@@ -21,3 +21,34 @@ export interface Product {
   in_stock: boolean;
   created_at?: string;
 }
+
+export interface OrderItem {
+  product_id: string;
+  name: string;
+  brand?: string;
+  variant?: string;
+  price: number;
+  qty: number;
+  image_url?: string | null;
+}
+
+export type OrderStatus =
+  | "abandonado"
+  | "aguardando"
+  | "confirmado"
+  | "entregue"
+  | "cancelado";
+
+export interface Order {
+  id: string;
+  order_code: string;
+  status: OrderStatus;
+  customer_name?: string | null;
+  customer_phone?: string | null;
+  delivery_type?: string | null;
+  notes?: string | null;
+  items: OrderItem[];
+  total: number;
+  created_at: string;
+  updated_at?: string;
+}

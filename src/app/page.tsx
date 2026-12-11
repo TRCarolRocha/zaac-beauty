@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ShoppingBag,
@@ -19,11 +19,14 @@ import {
   ShieldCheck,
   Gift,
   Truck,
+  Receipt,
+  RotateCcw,
 } from "lucide-react";
-import { supabase, Product } from "@/lib/supabase";
+import { supabase, Product, Order, OrderItem } from "@/lib/supabase";
+import { ZetrionBadge } from "@/components/ZetrionBadge";
 
 const WHATSAPP_NUMBER = "5586988980319";
-const CATEGORIES = [
+const DEFAULT_CATEGORIES = [
   "Todos",
   "Batom e Gloss",
   "Make",
@@ -32,6 +35,25 @@ const CATEGORIES = [
   "Body Splash",
   "Kits e Combos",
 ];
+
+const STATUS_BADGE: Record<string, { label: string; className: string }> = {
+  aguardando: {
+    label: "Enviado no WhatsApp",
+    className: "bg-amber-100 text-amber-900 border-amber-200",
+  },
+  confirmado: {
+    label: "Confirmado",
+    className: "bg-blue-100 text-blue-900 border-blue-200",
+  },
+  entregue: {
+    label: "Entregue",
+    className: "bg-emerald-100 text-emerald-900 border-emerald-200",
+  },
+  cancelado: {
+    label: "Cancelado",
+    className: "bg-red-100 text-red-800 border-red-200",
+  },
+};
 
 interface CartItem {
   key: string;
@@ -47,16 +69,29 @@ function formatBRL(value: number) {
   });
 }
 
+function formatDate(dateStr: string) {
+  return new Date(dateStr).toLocaleDateString("pt-BR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export default function ZaacCatalogPage() {
   const [products, setProducts] = useState<Product[]>([]);
+  const [categories, setCategories] = useState<string[]>(DEFAULT_CATEGORIES);
   const [loading, setLoading] = useState(true);
 
+  // Filtros
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("Todos");
   const [priceRange, setPriceRange] = useState("");
   const [sortBy, setSortBy] = useState("destaque");
   const [onlyFavs, setOnlyFavs] = useState(false);
 
+  // Interações
   const [cart, setCart] = useState<CartItem[]>([]);
   const [favs, setFavs] = useState<string[]>([]);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
@@ -64,10 +99,24 @@ export default function ZaacCatalogPage() {
   const [cartOpen, setCartOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
+  // Dados do cliente na sacola
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
   const [deliveryType, setDeliveryType] = useState("Entrega em Altos – PI");
   const [customerNotes, setCustomerNotes] = useState("");
+  const [sendingOrder, setSendingOrder] = useState(false);
+
+  // Rascunho de carrinho abandonado + Histórico Meus Pedidos
+  const [draftId, setDraftId] = useState<string | null>(null);
+  const [myOrderIds, setMyOrderIds] = useState<string[]>([]);
+  const [ordersOpen, setOrdersOpen] = useState(false);
+  const [myOrders, setMyOrders] = useState<Order[]>([]);
+  const [loadingOrders, setLoadingOrders] = useState(false);
+  const [lookupCode, setLookupCode] = useState("");
+  const [lookupPhone, setLookupPhone] = useState("");
+  const [lookupMsg, setLookupMsg] = useState<string | null>(null);
+
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     async function loadProducts() {
@@ -83,15 +132,40 @@ export default function ZaacCatalogPage() {
       }
       setLoading(false);
     }
+
+    async function loadCategories() {
+      const { data } = await supabase
+        .from("categories")
+        .select("name")
+        .order("name", { ascending: true });
+
+      if (data && data.length > 0) {
+        setCategories([
+          "Todos",
+          ...data.map((c: { name: string }) => c.name),
+        ]);
+      }
+    }
+
     loadProducts();
+    loadCategories();
 
     try {
       const savedCart = localStorage.getItem("zaac_cart");
       const savedFavs = localStorage.getItem("zaac_favs");
+      const savedOrderIds = localStorage.getItem("zaac_my_orders");
+      const savedDraft = localStorage.getItem("zaac_draft_id");
+      const savedName = localStorage.getItem("zaac_customer_name");
+      const savedPhone = localStorage.getItem("zaac_customer_phone");
+
       if (savedCart) setCart(JSON.parse(savedCart));
       if (savedFavs) setFavs(JSON.parse(savedFavs));
+      if (savedOrderIds) setMyOrderIds(JSON.parse(savedOrderIds));
+      if (savedDraft) setDraftId(savedDraft);
+      if (savedName) setCustomerName(savedName);
+      if (savedPhone) setCustomerPhone(savedPhone);
     } catch {
-      // ignora erro de storage
+      // ignora
     }
   }, []);
 
@@ -110,6 +184,69 @@ export default function ZaacCatalogPage() {
       // ignora
     }
   }, [favs]);
+
+  const totalItems = useMemo(
+    () => cart.reduce((acc, item) => acc + item.qty, 0),
+    [cart]
+  );
+
+  const totalValue = useMemo(
+    () => cart.reduce((acc, item) => acc + item.product.price * item.qty, 0),
+    [cart]
+  );
+
+  // Salva rascunho de carrinho abandonado automaticamente quando cliente preenche nome ou WhatsApp
+  useEffect(() => {
+    if (cart.length === 0) return;
+    const digits = customerPhone.replace(/\D/g, "");
+    if (customerName.trim().length < 2 && digits.length < 8) return;
+
+    if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
+
+    draftTimerRef.current = setTimeout(async () => {
+      try {
+        const itemsPayload: OrderItem[] = cart.map((i) => ({
+          product_id: i.product.id,
+          name: i.product.name,
+          brand: i.product.brand,
+          variant: i.variant,
+          price: i.product.price,
+          qty: i.qty,
+          image_url: i.product.image_url,
+        }));
+
+        const { data } = await supabase.rpc("save_order_draft", {
+          p_draft_id: draftId,
+          p_customer_name: customerName.trim() || null,
+          p_customer_phone: customerPhone.trim() || null,
+          p_delivery_type: deliveryType,
+          p_notes: customerNotes.trim() || null,
+          p_items: itemsPayload,
+          p_total: totalValue,
+        });
+
+        const row = Array.isArray(data) ? data[0] : data;
+        if (row?.id && row.id !== draftId) {
+          setDraftId(row.id);
+          localStorage.setItem("zaac_draft_id", row.id);
+        }
+      } catch {
+        // falha silenciosa no rascunho
+      }
+    }, 1500);
+
+    return () => {
+      if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
+    };
+  }, [
+    cart,
+    customerName,
+    customerPhone,
+    deliveryType,
+    customerNotes,
+    totalValue,
+    draftId,
+  ]);
 
   function showToast(msg: string) {
     setToast(msg);
@@ -151,15 +288,73 @@ export default function ZaacCatalogPage() {
     setCart((prev) => prev.filter((i) => i.key !== key));
   }
 
-  const totalItems = useMemo(
-    () => cart.reduce((acc, item) => acc + item.qty, 0),
-    [cart]
-  );
+  async function openMyOrders() {
+    setOrdersOpen(true);
+    setLookupMsg(null);
+    if (myOrderIds.length === 0) {
+      setMyOrders([]);
+      return;
+    }
+    setLoadingOrders(true);
+    const { data } = await supabase.rpc("get_my_orders", {
+      p_ids: myOrderIds,
+    });
+    if (data) setMyOrders(data as Order[]);
+    setLoadingOrders(false);
+  }
 
-  const totalValue = useMemo(
-    () => cart.reduce((acc, item) => acc + item.product.price * item.qty, 0),
-    [cart]
-  );
+  async function handleLookupOrder(e: React.FormEvent) {
+    e.preventDefault();
+    setLookupMsg(null);
+    if (!lookupCode.trim() || lookupPhone.replace(/\D/g, "").length < 8) {
+      setLookupMsg("Informe o código (ex: ZAAC-101) e seu WhatsApp.");
+      return;
+    }
+
+    const { data } = await supabase.rpc("lookup_order", {
+      p_code: lookupCode.trim(),
+      p_phone: lookupPhone.trim(),
+    });
+
+    const found = (Array.isArray(data) ? data[0] : data) as Order | undefined;
+    if (!found) {
+      setLookupMsg("Pedido não encontrado. Confira o código e o WhatsApp.");
+      return;
+    }
+
+    const updatedIds = Array.from(new Set([found.id, ...myOrderIds]));
+    setMyOrderIds(updatedIds);
+    try {
+      localStorage.setItem("zaac_my_orders", JSON.stringify(updatedIds));
+    } catch {
+      // ignora
+    }
+
+    setMyOrders((prev) => [found, ...prev.filter((o) => o.id !== found.id)]);
+    setLookupCode("");
+    setLookupPhone("");
+    showToast(`Pedido #${found.order_code} localizado!`);
+  }
+
+  function handleReorder(order: Order) {
+    let added = 0;
+    order.items.forEach((item) => {
+      const match = products.find((p) => p.id === item.product_id);
+      if (match) {
+        for (let i = 0; i < item.qty; i++) {
+          addToCart(match, item.variant);
+        }
+        added++;
+      }
+    });
+    setOrdersOpen(false);
+    if (added > 0) {
+      setCartOpen(true);
+      showToast("Itens adicionados novamente à sua sacola!");
+    } else {
+      showToast("Os itens deste pedido não estão mais disponíveis no catálogo.");
+    }
+  }
 
   const filteredProducts = useMemo(() => {
     let list = [...products];
@@ -204,12 +399,53 @@ export default function ZaacCatalogPage() {
     return list;
   }, [products, onlyFavs, favs, category, search, priceRange, sortBy]);
 
-  function handleSendWhatsApp() {
+  async function handleSendWhatsApp() {
     if (!customerName.trim()) {
       showToast("Informe seu nome para enviar o pedido");
       return;
     }
-    if (cart.length === 0) return;
+    if (cart.length === 0 || sendingOrder) return;
+
+    setSendingOrder(true);
+    let orderCode = "";
+
+    try {
+      const itemsPayload: OrderItem[] = cart.map((i) => ({
+        product_id: i.product.id,
+        name: i.product.name,
+        brand: i.product.brand,
+        variant: i.variant,
+        price: i.product.price,
+        qty: i.qty,
+        image_url: i.product.image_url,
+      }));
+
+      const { data } = await supabase.rpc("finalize_order", {
+        p_draft_id: draftId,
+        p_customer_name: customerName.trim(),
+        p_customer_phone: customerPhone.trim() || null,
+        p_delivery_type: deliveryType,
+        p_notes: customerNotes.trim() || null,
+        p_items: itemsPayload,
+        p_total: totalValue,
+      });
+
+      const row = Array.isArray(data) ? data[0] : data;
+      if (row?.id) {
+        orderCode = row.order_code || "";
+        const updatedIds = Array.from(new Set([row.id, ...myOrderIds]));
+        setMyOrderIds(updatedIds);
+        localStorage.setItem("zaac_my_orders", JSON.stringify(updatedIds));
+        localStorage.removeItem("zaac_draft_id");
+        localStorage.setItem("zaac_customer_name", customerName.trim());
+        if (customerPhone.trim()) {
+          localStorage.setItem("zaac_customer_phone", customerPhone.trim());
+        }
+        setDraftId(null);
+      }
+    } catch {
+      // Mesmo se o banco falhar, não trava o envio pro WhatsApp
+    }
 
     const linhasItens = cart
       .map((item) => {
@@ -221,6 +457,7 @@ export default function ZaacCatalogPage() {
 
     const mensagem = [
       `Olá, *ZAAC Beauty*! ✨ Gostaria de finalizar meu pedido pelo catálogo:`,
+      orderCode ? `*Pedido:* #${orderCode}` : "",
       ``,
       `*Itens da Sacola:*`,
       linhasItens,
@@ -231,12 +468,23 @@ export default function ZaacCatalogPage() {
       customerPhone.trim() ? `*WhatsApp:* ${customerPhone.trim()}` : "",
       customerNotes.trim() ? `*Observações:* ${customerNotes.trim()}` : "",
     ]
-      .filter(Boolean)
+      .filter((line) => line !== undefined)
       .join("\n");
 
     const url = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(
       mensagem
     )}`;
+
+    setCart([]);
+    setCustomerNotes("");
+    setCartOpen(false);
+    setSendingOrder(false);
+    showToast(
+      orderCode
+        ? `Pedido #${orderCode} salvo! Abrindo WhatsApp...`
+        : "Abrindo WhatsApp..."
+    );
+
     window.open(url, "_blank", "noopener,noreferrer");
   }
 
@@ -264,7 +512,7 @@ export default function ZaacCatalogPage() {
 
   return (
     <div className="min-h-screen bg-[#F3E8EA] text-[#260E15] flex flex-col">
-      {/* Faixa superior de alto contraste */}
+      {/* Faixa superior */}
       <div className="bg-[#240B13] text-[#F7EAEB] text-[11px] sm:text-xs py-2.5 px-4 text-center tracking-wider font-medium border-b border-[#D7B58C]/25">
         <span className="text-[#E6C9A2]">✦</span> A beleza está nos detalhes
         <span className="mx-2 text-[#D7B58C]/50">|</span> Altos – PI
@@ -272,9 +520,9 @@ export default function ZaacCatalogPage() {
         WhatsApp
       </div>
 
-      {/* Header com Glassmorphism e sombra real */}
+      {/* Header */}
       <header className="sticky top-0 z-40 bg-white/90 backdrop-blur-xl border-b border-[#E3CFD3] shadow-[0_6px_24px_rgba(38,14,21,0.06)]">
-        <div className="max-w-6xl mx-auto px-4 py-3.5 flex items-center justify-between gap-4">
+        <div className="max-w-6xl mx-auto px-4 py-3.5 flex items-center justify-between gap-3">
           {/* Logomarca */}
           <button
             onClick={() => {
@@ -308,7 +556,7 @@ export default function ZaacCatalogPage() {
           </button>
 
           {/* Busca desktop */}
-          <div className="hidden md:flex flex-1 max-w-lg relative">
+          <div className="hidden md:flex flex-1 max-w-md relative">
             <Search className="w-4 h-4 text-[#8C5A66] absolute left-4 top-1/2 -translate-y-1/2" />
             <input
               type="text"
@@ -329,7 +577,23 @@ export default function ZaacCatalogPage() {
           </div>
 
           {/* Ações */}
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
+            {/* Meus Pedidos */}
+            <button
+              onClick={openMyOrders}
+              className="relative p-2.5 rounded-full bg-white text-[#5C1028] border border-[#DEC7CC] hover:border-[#7A1E3A] hover:bg-[#FAF2F3] shadow-xs transition cursor-pointer"
+              aria-label="Meus pedidos"
+              title="Meus pedidos"
+            >
+              <Receipt className="w-5 h-5" />
+              {myOrderIds.length > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 min-w-5 h-5 px-1 rounded-full bg-[#7A1E3A] text-white text-[10px] font-bold flex items-center justify-center ring-2 ring-white">
+                  {myOrderIds.length}
+                </span>
+              )}
+            </button>
+
+            {/* Favoritos */}
             <button
               onClick={() => setOnlyFavs((v) => !v)}
               className={`relative p-2.5 rounded-full border transition-all cursor-pointer ${
@@ -351,9 +615,10 @@ export default function ZaacCatalogPage() {
               )}
             </button>
 
+            {/* Sacola */}
             <button
               onClick={() => setCartOpen(true)}
-              className="relative flex items-center gap-2 px-4 py-2.5 rounded-full bg-gradient-to-r from-[#7A1E3A] to-[#4E0F23] text-white hover:brightness-110 transition-all cursor-pointer shadow-md shadow-[#7A1E3A]/30"
+              className="relative flex items-center gap-2 px-3.5 sm:px-4 py-2.5 rounded-full bg-gradient-to-r from-[#7A1E3A] to-[#4E0F23] text-white hover:brightness-110 transition-all cursor-pointer shadow-md shadow-[#7A1E3A]/30"
               aria-label="Abrir sacola"
             >
               <ShoppingBag className="w-4 h-4" />
@@ -393,10 +658,10 @@ export default function ZaacCatalogPage() {
         </div>
       </header>
 
-      {/* Navegação de Categorias com separação nítida */}
+      {/* Navegação de Categorias Dinâmicas */}
       <nav className="bg-[#FAF5F6] border-b border-[#E3CFD3]">
         <div className="max-w-6xl mx-auto px-4 py-3 flex gap-2 overflow-x-auto no-scrollbar">
-          {CATEGORIES.map((cat) => {
+          {categories.map((cat) => {
             const active = category === cat && !onlyFavs;
             return (
               <button
@@ -418,11 +683,10 @@ export default function ZaacCatalogPage() {
         </div>
       </nav>
 
-      {/* Hero Editorial com profundidade + Card flutuante */}
+      {/* Hero */}
       {!search && category === "Todos" && !onlyFavs && (
         <section className="max-w-6xl mx-auto w-full px-4 pt-7">
           <div className="rounded-3xl bg-gradient-to-br from-[#2B0A16] via-[#6B1531] to-[#3B0D1D] text-white p-6 sm:p-10 lg:p-12 relative overflow-hidden shadow-[0_20px_50px_rgba(43,10,22,0.28)] ring-1 ring-white/15">
-            {/* Luzes de profundidade */}
             <div className="absolute -right-16 -top-20 w-80 h-80 rounded-full bg-[#E6C9A2]/20 blur-3xl pointer-events-none" />
             <div className="absolute left-1/3 -bottom-24 w-72 h-72 rounded-full bg-[#C85A7C]/25 blur-3xl pointer-events-none" />
 
@@ -461,7 +725,6 @@ export default function ZaacCatalogPage() {
                 </div>
               </div>
 
-              {/* Card Glassmorphism de diferenciais */}
               <div className="lg:col-span-5">
                 <div className="rounded-2xl bg-white/10 backdrop-blur-md border border-white/15 p-5 sm:p-6 space-y-4 shadow-xl">
                   <div className="flex items-start gap-3.5">
@@ -501,7 +764,7 @@ export default function ZaacCatalogPage() {
                         Pedido fácil sem cadastro
                       </p>
                       <p className="text-xs text-[#E7CDD2] mt-0.5">
-                        Monte sua sacola e confirme direto no WhatsApp.
+                        Monte sua sacola e acompanhe seus pedidos pelo navegador.
                       </p>
                     </div>
                   </div>
@@ -510,29 +773,12 @@ export default function ZaacCatalogPage() {
             </div>
           </div>
 
-          {/* 4 Passos com cards elevados */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 mt-6">
             {[
-              {
-                n: "01",
-                t: "Escolha os itens",
-                d: "Toque em Adicionar na vitrine",
-              },
-              {
-                n: "02",
-                t: "Abra a sacola",
-                d: "Confira itens e valor total",
-              },
-              {
-                n: "03",
-                t: "Seus dados",
-                d: "Nome e forma de recebimento",
-              },
-              {
-                n: "04",
-                t: "Envie no WhatsApp",
-                d: "Confirmamos tudo com você",
-              },
+              { n: "01", t: "Escolha os itens", d: "Toque em Adicionar na vitrine" },
+              { n: "02", t: "Abra a sacola", d: "Confira itens e valor total" },
+              { n: "03", t: "Seus dados", d: "Nome e forma de recebimento" },
+              { n: "04", t: "Envie no WhatsApp", d: "Confirmamos tudo com você" },
             ].map((step) => (
               <div
                 key={step.n}
@@ -555,7 +801,7 @@ export default function ZaacCatalogPage() {
         </section>
       )}
 
-      {/* Vitrine com separação clara */}
+      {/* Vitrine */}
       <main id="vitrine" className="max-w-6xl mx-auto w-full px-4 py-10 flex-1">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 mb-7 border-b border-[#DEC7CC]">
           <div>
@@ -579,7 +825,7 @@ export default function ZaacCatalogPage() {
             <select
               value={priceRange}
               onChange={(e) => setPriceRange(e.target.value)}
-              className="px-3.5 py-2.5 rounded-xl bg-white border border-[#D8BFC4] text-xs sm:text-sm font-medium text-[#260E15] shadow-xs focus:outline-none focus:border-[#7A1E3A] focus:ring-2 focus:ring-[#7A1E3A]/15"
+              className="px-3.5 py-2.5 rounded-xl bg-white border border-[#D8BFC4] text-xs sm:text-sm font-medium text-[#260E15] shadow-xs focus:outline-none focus:border-[#7A1E3A]"
               aria-label="Filtrar por preço"
             >
               <option value="">Qualquer valor</option>
@@ -592,7 +838,7 @@ export default function ZaacCatalogPage() {
             <select
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value)}
-              className="px-3.5 py-2.5 rounded-xl bg-white border border-[#D8BFC4] text-xs sm:text-sm font-medium text-[#260E15] shadow-xs focus:outline-none focus:border-[#7A1E3A] focus:ring-2 focus:ring-[#7A1E3A]/15"
+              className="px-3.5 py-2.5 rounded-xl bg-white border border-[#D8BFC4] text-xs sm:text-sm font-medium text-[#260E15] shadow-xs focus:outline-none focus:border-[#7A1E3A]"
               aria-label="Ordenar produtos"
             >
               <option value="destaque">Em destaque</option>
@@ -617,7 +863,6 @@ export default function ZaacCatalogPage() {
           </div>
         </div>
 
-        {/* Loading */}
         {loading ? (
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6">
             {[1, 2, 3, 4].map((n) => (
@@ -682,7 +927,6 @@ export default function ZaacCatalogPage() {
                   key={product.id}
                   className="bg-white rounded-2xl border border-[#E2CDD1] overflow-hidden flex flex-col shadow-[0_6px_22px_rgba(38,14,21,0.06)] hover:shadow-[0_18px_38px_rgba(122,30,58,0.16)] hover:border-[#C88D94] hover:-translate-y-1 transition-all duration-300 group"
                 >
-                  {/* Imagem */}
                   <div className="relative aspect-square bg-[#F7EFF0] overflow-hidden border-b border-[#EFE3E6]">
                     <button
                       onClick={() => openProduct(product)}
@@ -704,7 +948,6 @@ export default function ZaacCatalogPage() {
                       )}
                     </button>
 
-                    {/* Badges com contraste alto */}
                     <div className="absolute top-2.5 left-2.5 flex flex-col gap-1.5 pointer-events-none">
                       {product.is_offer && (
                         <span className="px-2.5 py-0.5 rounded-full bg-[#7A1E3A] text-white text-[10px] font-bold uppercase tracking-wider shadow-sm">
@@ -723,7 +966,6 @@ export default function ZaacCatalogPage() {
                       )}
                     </div>
 
-                    {/* Favoritar */}
                     <button
                       onClick={() => toggleFav(product.id)}
                       className="absolute top-2.5 right-2.5 p-2 rounded-full bg-white/95 text-[#7A1E3A] border border-[#EFE1E4] hover:scale-110 transition shadow-sm cursor-pointer"
@@ -736,7 +978,6 @@ export default function ZaacCatalogPage() {
                     </button>
                   </div>
 
-                  {/* Info */}
                   <div className="p-3.5 sm:p-4 flex flex-col flex-1">
                     <span className="text-[10px] uppercase tracking-[0.14em] text-[#8E5B66] font-bold">
                       {product.brand}
@@ -781,12 +1022,15 @@ export default function ZaacCatalogPage() {
         )}
       </main>
 
-      {/* Rodapé escuro de alto contraste */}
+      {/* Rodapé com Selo Zetrion */}
       <footer className="bg-[#240B13] text-[#EFE0E3] border-t border-[#D7B58C]/25 mt-14 pb-24 sm:pb-12">
         <div className="max-w-6xl mx-auto px-4 py-12 grid sm:grid-cols-3 gap-8 text-sm">
           <div>
             <p className="font-serif text-2xl font-bold text-white tracking-[0.12em]">
-              ZAAC <span className="text-[#E6C9A2] text-sm font-sans tracking-[0.25em] uppercase font-medium">Beauty</span>
+              ZAAC{" "}
+              <span className="text-[#E6C9A2] text-sm font-sans tracking-[0.25em] uppercase font-medium">
+                Beauty
+              </span>
             </p>
             <p className="text-xs text-[#C9AEB4] mt-2.5 leading-relaxed max-w-xs">
               A beleza está nos detalhes. Cosméticos, perfumaria, maquiagem,
@@ -832,17 +1076,14 @@ export default function ZaacCatalogPage() {
               @zaac.beauty
             </a>
           </div>
-          <div className="flex flex-col sm:items-end justify-between text-xs text-[#BFA1A8]">
+          <div className="flex flex-col sm:items-end justify-between gap-5 text-xs text-[#BFA1A8]">
             <Link
               href="/admin"
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white/10 border border-white/15 text-[#F0D5B0] hover:bg-white/15 transition"
             >
               <Lock className="w-3.5 h-3.5" /> Área Administrativa
             </Link>
-            <p className="mt-5 sm:mt-0">
-              Desenvolvido por{" "}
-              <strong className="text-white">Zetrion</strong>
-            </p>
+            <ZetrionBadge variant="dark" />
           </div>
         </div>
       </footer>
@@ -867,7 +1108,7 @@ export default function ZaacCatalogPage() {
         </div>
       )}
 
-      {/* Modal de Detalhes */}
+      {/* Modal de Detalhes do Produto */}
       {selectedProduct && (
         <div
           className="fixed inset-0 z-50 bg-[#1B070E]/70 backdrop-blur-sm flex items-center justify-center p-4"
@@ -987,6 +1228,149 @@ export default function ZaacCatalogPage() {
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Gaveta Meus Pedidos */}
+      {ordersOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-[#1B070E]/65 backdrop-blur-sm flex justify-end"
+          onClick={() => setOrdersOpen(false)}
+        >
+          <aside
+            className="bg-white w-full max-w-md h-full flex flex-col shadow-2xl border-l border-[#E3CFD3]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-[#240B13] text-white flex items-center justify-between">
+              <h2 className="font-serif text-xl font-bold flex items-center gap-2">
+                <Receipt className="w-5 h-5 text-[#E6C9A2]" /> Meus Pedidos
+              </h2>
+              <button
+                onClick={() => setOrdersOpen(false)}
+                className="p-1.5 rounded-full text-white/80 hover:bg-white/15 cursor-pointer"
+                aria-label="Fechar"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {loadingOrders ? (
+                <p className="text-sm text-[#6E4A53] text-center py-8">
+                  Buscando seu histórico...
+                </p>
+              ) : myOrders.length === 0 ? (
+                <div className="text-center py-8">
+                  <div className="w-14 h-14 rounded-2xl bg-[#F7ECEE] text-[#8E5B66] flex items-center justify-center mx-auto mb-3">
+                    <Receipt className="w-7 h-7" />
+                  </div>
+                  <p className="font-serif text-lg font-bold text-[#260E15]">
+                    Nenhum pedido neste navegador
+                  </p>
+                  <p className="text-xs text-[#6E4A53] mt-1">
+                    Seus pedidos feitos por aqui ficam salvos automaticamente
+                    para você acompanhar o status.
+                  </p>
+                </div>
+              ) : (
+                myOrders.map((order) => {
+                  const st = STATUS_BADGE[order.status] || {
+                    label: order.status,
+                    className: "bg-stone-100 text-stone-700 border-stone-200",
+                  };
+
+                  return (
+                    <div
+                      key={order.id}
+                      className="rounded-2xl border border-[#E2CDD1] bg-[#FAF6F7] p-4 space-y-3"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <p className="text-sm font-extrabold text-[#260E15]">
+                            Pedido #{order.order_code}
+                          </p>
+                          <p className="text-[11px] text-[#6E4A53]">
+                            {formatDate(order.created_at)}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${st.className}`}
+                        >
+                          {st.label}
+                        </span>
+                      </div>
+
+                      <div className="space-y-1 border-y border-[#EAE0E2] py-2.5 text-xs text-[#4A2530]">
+                        {order.items.map((it, idx) => (
+                          <div
+                            key={`${order.id}-${idx}`}
+                            className="flex justify-between gap-2"
+                          >
+                            <span className="truncate">
+                              {it.qty}x {it.name}
+                              {it.variant ? ` (${it.variant})` : ""}
+                            </span>
+                            <span className="font-semibold shrink-0">
+                              {formatBRL(it.price * it.qty)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <span className="text-sm font-extrabold text-[#7A1E3A]">
+                          Total: {formatBRL(Number(order.total))}
+                        </span>
+                        <button
+                          onClick={() => handleReorder(order)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#D8BFC4] text-xs font-bold text-[#7A1E3A] hover:bg-[#7A1E3A] hover:text-white transition cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" /> Pedir novamente
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+
+              {/* Busca manual por código + WhatsApp */}
+              <form
+                onSubmit={handleLookupOrder}
+                className="rounded-2xl border border-[#DEC7CC] bg-[#F8F1F2] p-4 space-y-2.5 mt-4"
+              >
+                <p className="text-xs font-bold text-[#260E15]">
+                  Comprou em outro aparelho? Localize seu pedido:
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={lookupCode}
+                    onChange={(e) => setLookupCode(e.target.value)}
+                    placeholder="Ex: ZAAC-101"
+                    className="px-3 py-2 rounded-xl bg-white border border-[#D8BFC4] text-xs focus:outline-none focus:border-[#7A1E3A]"
+                  />
+                  <input
+                    type="tel"
+                    value={lookupPhone}
+                    onChange={(e) => setLookupPhone(e.target.value)}
+                    placeholder="Seu WhatsApp"
+                    className="px-3 py-2 rounded-xl bg-white border border-[#D8BFC4] text-xs focus:outline-none focus:border-[#7A1E3A]"
+                  />
+                </div>
+                {lookupMsg && (
+                  <p className="text-[11px] font-semibold text-[#7A1E3A]">
+                    {lookupMsg}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  className="w-full py-2 rounded-xl bg-[#240B13] text-white text-xs font-bold hover:bg-[#7A1E3A] transition cursor-pointer"
+                >
+                  Consultar pedido
+                </button>
+              </form>
+            </div>
+          </aside>
         </div>
       )}
 
@@ -1148,10 +1532,13 @@ export default function ZaacCatalogPage() {
 
                   <button
                     onClick={handleSendWhatsApp}
-                    className="w-full py-3.5 rounded-xl bg-[#1E9E52] hover:bg-[#178443] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md shadow-emerald-900/20 transition cursor-pointer"
+                    disabled={sendingOrder}
+                    className="w-full py-3.5 rounded-xl bg-[#1E9E52] hover:bg-[#178443] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md shadow-emerald-900/20 transition cursor-pointer"
                   >
                     <MessageCircle className="w-5 h-5" />
-                    Enviar pedido no WhatsApp
+                    {sendingOrder
+                      ? "Registrando pedido..."
+                      : "Enviar pedido no WhatsApp"}
                   </button>
 
                   <button
