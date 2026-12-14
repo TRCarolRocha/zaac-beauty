@@ -23,15 +23,6 @@ import {
 import { supabase, Product, Order, OrderStatus } from "@/lib/supabase";
 import { ZetrionBadge } from "@/components/ZetrionBadge";
 
-const DEFAULT_CATEGORIES = [
-  "Batom e Gloss",
-  "Make",
-  "Perfumes",
-  "Skincare",
-  "Body Splash",
-  "Kits e Combos",
-];
-
 function formatBRL(value: number) {
   return value.toLocaleString("pt-BR", {
     style: "currency",
@@ -72,7 +63,7 @@ export default function AdminPage() {
   // Dados
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
-  const [categories, setCategories] = useState<string[]>(DEFAULT_CATEGORIES);
+  const [categories, setCategories] = useState<string[]>([]);
   const [search, setSearch] = useState("");
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -86,7 +77,7 @@ export default function AdminPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [brand, setBrand] = useState("ZAAC Beauty");
-  const [category, setCategory] = useState(DEFAULT_CATEGORIES[0]);
+  const [category, setCategory] = useState("");
   const [price, setPrice] = useState("");
   const [oldPrice, setOldPrice] = useState("");
   const [description, setDescription] = useState("");
@@ -144,16 +135,33 @@ export default function AdminPage() {
       .select("name")
       .order("name", { ascending: true });
 
-    if (data && data.length > 0) {
-      const names = data.map((c: { name: string }) => c.name);
+    if (data) {
+      const names = data
+        .map((c: { name: string }) => (c.name || "").trim())
+        .filter(Boolean)
+        .sort((a: string, b: string) => a.localeCompare(b, "pt-BR"));
+
       setCategories(names);
-      setCategory((prev) => (names.includes(prev) ? prev : names[0]));
+      setCategory((prev) =>
+        prev && names.includes(prev) ? prev : names[0] || ""
+      );
     }
   }
 
   async function handleCreateCategory() {
     const trimmed = newCategoryName.trim();
     if (!trimmed) return;
+
+    const existing = categories.find(
+      (c) => c.toLowerCase() === trimmed.toLowerCase()
+    );
+    if (existing) {
+      setCategory(existing);
+      setNewCategoryName("");
+      setCreatingCategory(false);
+      setFeedback(`Categoria "${existing}" já existe e foi selecionada.`);
+      return;
+    }
 
     setSavingCategory(true);
     setFeedback(null);
@@ -164,7 +172,7 @@ export default function AdminPage() {
 
     if (!error) {
       const updated = Array.from(new Set([...categories, trimmed])).sort(
-        (a, b) => a.localeCompare(b)
+        (a, b) => a.localeCompare(b, "pt-BR")
       );
       setCategories(updated);
       setCategory(trimmed);
@@ -202,7 +210,7 @@ export default function AdminPage() {
     setEditingId(null);
     setName("");
     setBrand("ZAAC Beauty");
-    setCategory(categories[0] || DEFAULT_CATEGORIES[0]);
+    setCategory(categories[0] || "");
     setCreatingCategory(false);
     setNewCategoryName("");
     setPrice("");
@@ -223,14 +231,16 @@ export default function AdminPage() {
     setEditingId(p.id);
     setName(p.name);
     setBrand(p.brand);
-    if (!categories.includes(p.category)) {
+
+    const trimmedCat = (p.category || "").trim();
+    if (trimmedCat && !categories.includes(trimmedCat)) {
       setCategories((prev) =>
-        Array.from(new Set([...prev, p.category])).sort((a, b) =>
-          a.localeCompare(b)
+        Array.from(new Set([...prev, trimmedCat])).sort((a, b) =>
+          a.localeCompare(b, "pt-BR")
         )
       );
     }
-    setCategory(p.category);
+    setCategory(trimmedCat || categories[0] || "");
     setCreatingCategory(false);
     setNewCategoryName("");
     setPrice(String(p.price));
@@ -259,7 +269,14 @@ export default function AdminPage() {
     if (!name.trim() || !price) return;
 
     if (creatingCategory) {
-      setFeedback("Salve ou cancele a nova categoria antes de cadastrar o produto.");
+      setFeedback(
+        "Salve ou cancele a nova categoria antes de cadastrar o produto."
+      );
+      return;
+    }
+
+    if (!category.trim()) {
+      setFeedback("Selecione ou crie uma categoria antes de cadastrar o produto.");
       return;
     }
 
@@ -301,7 +318,7 @@ export default function AdminPage() {
       const payload = {
         name: name.trim(),
         brand: brand.trim() || "ZAAC Beauty",
-        category,
+        category: category.trim(),
         price: parsedPrice,
         old_price: parsedOldPrice,
         description: description.trim() || null,
@@ -330,7 +347,9 @@ export default function AdminPage() {
       await loadProducts();
     } catch (err) {
       console.error(err);
-      setFeedback("Erro ao salvar produto. Verifique os campos e tente novamente.");
+      setFeedback(
+        "Erro ao salvar produto. Verifique os campos e tente novamente."
+      );
     } finally {
       setSaving(false);
     }
@@ -711,6 +730,9 @@ export default function AdminPage() {
                       }}
                       className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#D2BBC0] text-sm focus:outline-none focus:border-[#7A1E3A]"
                     >
+                      {categories.length === 0 && (
+                        <option value="">Selecione ou crie...</option>
+                      )}
                       {categories.map((c) => (
                         <option key={c} value={c}>
                           {c}

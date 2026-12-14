@@ -26,15 +26,6 @@ import { supabase, Product, Order, OrderItem } from "@/lib/supabase";
 import { ZetrionBadge } from "@/components/ZetrionBadge";
 
 const WHATSAPP_NUMBER = "5586988980319";
-const DEFAULT_CATEGORIES = [
-  "Todos",
-  "Batom e Gloss",
-  "Make",
-  "Perfumes",
-  "Skincare",
-  "Body Splash",
-  "Kits e Combos",
-];
 
 const STATUS_BADGE: Record<string, { label: string; className: string }> = {
   aguardando: {
@@ -81,7 +72,7 @@ function formatDate(dateStr: string) {
 
 export default function ZaacCatalogPage() {
   const [products, setProducts] = useState<Product[]>([]);
-  const [categories, setCategories] = useState<string[]>(DEFAULT_CATEGORIES);
+  const [dbCategories, setDbCategories] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Filtros
@@ -119,36 +110,37 @@ export default function ZaacCatalogPage() {
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    async function loadProducts() {
+    async function loadInitialData() {
       setLoading(true);
-      const { data, error } = await supabase
-        .from("products")
-        .select("*")
-        .eq("in_stock", true)
-        .order("created_at", { ascending: false });
 
-      if (!error && data) {
-        setProducts(data as Product[]);
+      const [productsRes, categoriesRes] = await Promise.all([
+        supabase
+          .from("products")
+          .select("*")
+          .eq("in_stock", true)
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("categories")
+          .select("name")
+          .order("name", { ascending: true }),
+      ]);
+
+      if (!productsRes.error && productsRes.data) {
+        setProducts(productsRes.data as Product[]);
       }
+
+      if (!categoriesRes.error && categoriesRes.data) {
+        setDbCategories(
+          categoriesRes.data
+            .map((c: { name: string }) => (c.name || "").trim())
+            .filter(Boolean)
+        );
+      }
+
       setLoading(false);
     }
 
-    async function loadCategories() {
-      const { data } = await supabase
-        .from("categories")
-        .select("name")
-        .order("name", { ascending: true });
-
-      if (data && data.length > 0) {
-        setCategories([
-          "Todos",
-          ...data.map((c: { name: string }) => c.name),
-        ]);
-      }
-    }
-
-    loadProducts();
-    loadCategories();
+    loadInitialData();
 
     try {
       const savedCart = localStorage.getItem("zaac_cart");
@@ -184,6 +176,30 @@ export default function ZaacCatalogPage() {
       // ignora
     }
   }, [favs]);
+
+  // Exibe apenas categorias que existem no banco/produtos e têm pelo menos 1 produto ativo
+  const visibleCategories = useMemo(() => {
+    const dbNameMap = new Map<string, string>();
+    dbCategories.forEach((name) => {
+      dbNameMap.set(name.toLowerCase(), name);
+    });
+
+    const activeMap = new Map<string, string>();
+    products.forEach((p) => {
+      const raw = (p.category || "").trim();
+      if (!raw) return;
+      const key = raw.toLowerCase();
+      if (!activeMap.has(key)) {
+        activeMap.set(key, dbNameMap.get(key) || raw);
+      }
+    });
+
+    const sorted = Array.from(activeMap.values()).sort((a, b) =>
+      a.localeCompare(b, "pt-BR")
+    );
+
+    return ["Todos", ...sorted];
+  }, [products, dbCategories]);
 
   const totalItems = useMemo(
     () => cart.reduce((acc, item) => acc + item.qty, 0),
@@ -364,7 +380,9 @@ export default function ZaacCatalogPage() {
     }
 
     if (category !== "Todos") {
-      list = list.filter((p) => p.category === category);
+      list = list.filter(
+        (p) => (p.category || "").trim().toLowerCase() === category.toLowerCase()
+      );
     }
 
     if (search.trim()) {
@@ -658,30 +676,32 @@ export default function ZaacCatalogPage() {
         </div>
       </header>
 
-      {/* Navegação de Categorias Dinâmicas */}
-      <nav className="bg-[#FAF5F6] border-b border-[#E3CFD3]">
-        <div className="max-w-6xl mx-auto px-4 py-3 flex gap-2 overflow-x-auto no-scrollbar">
-          {categories.map((cat) => {
-            const active = category === cat && !onlyFavs;
-            return (
-              <button
-                key={cat}
-                onClick={() => {
-                  setOnlyFavs(false);
-                  setCategory(cat);
-                }}
-                className={`whitespace-nowrap px-4 py-2 rounded-full text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
-                  active
-                    ? "bg-gradient-to-r from-[#7A1E3A] to-[#4E0F23] text-white shadow-md shadow-[#7A1E3A]/25"
-                    : "bg-white text-[#4A2530] border border-[#DEC7CC] hover:border-[#7A1E3A] hover:text-[#7A1E3A] shadow-2xs"
-                }`}
-              >
-                {cat}
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      {/* Navegação de Categorias Dinâmicas (apenas categorias com produtos ativos) */}
+      {!loading && visibleCategories.length > 1 && (
+        <nav className="bg-[#FAF5F6] border-b border-[#E3CFD3]">
+          <div className="max-w-6xl mx-auto px-4 py-3 flex gap-2 overflow-x-auto no-scrollbar">
+            {visibleCategories.map((cat) => {
+              const active = category === cat && !onlyFavs;
+              return (
+                <button
+                  key={cat}
+                  onClick={() => {
+                    setOnlyFavs(false);
+                    setCategory(cat);
+                  }}
+                  className={`whitespace-nowrap px-4 py-2 rounded-full text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+                    active
+                      ? "bg-gradient-to-r from-[#7A1E3A] to-[#4E0F23] text-white shadow-md shadow-[#7A1E3A]/25"
+                      : "bg-white text-[#4A2530] border border-[#DEC7CC] hover:border-[#7A1E3A] hover:text-[#7A1E3A] shadow-2xs"
+                  }`}
+                >
+                  {cat}
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
 
       {/* Hero */}
       {!search && category === "Todos" && !onlyFavs && (
